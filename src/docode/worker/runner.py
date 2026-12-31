@@ -22,6 +22,7 @@ from docode.llm.weav_apicred_store import usage_record_from_snapshot
 from docode.storage.models import JobStatus
 from docode.storage.repository import JobRepository, terminal_status
 from docode.web.tools import WebTools, WebToolsConfig
+from docode.worker.attached import AttachedSandbox, run_attached
 
 
 DoBoxClientFactory = Callable[[], DoBoxClient]
@@ -38,7 +39,9 @@ class JobRunnerService:
         dobox_client_factory: DoBoxClientFactory | None = None,
         llm_factory: LLMFactory | None = None,
         credential_resolver_factory: CredentialResolverFactory | None = None,
+        attached: AttachedSandbox | None = None,
     ) -> None:
+        self.attached = attached
         self.config = config
         self.repository = repository
         self.dobox_client_factory = dobox_client_factory or (lambda: DoBoxClient(self.config.dobox_base_url, self.config.dobox_token))
@@ -53,6 +56,9 @@ class JobRunnerService:
         )
 
     async def run_job(self, job_id: str) -> None:
+        if self.attached is not None:
+            await run_attached(self.config, self.repository, job_id, self.attached, self.llm_factory)
+            return
         existing = await self.repository.get_job(job_id)
         if existing is None:
             return

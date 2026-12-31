@@ -121,6 +121,10 @@ class DoBoxClient:
             truncated=bool(data.get("truncated", False)),
         )
 
+    async def workspace_changes(self, project_id: str, agent_session_id: str | None = None) -> dict[str, Any]:
+        path = project_path(project_id, "git/diff", agent_session_id=agent_session_id)
+        return await self._request("GET", path, timeout=30)
+
     async def git_diff(self, project_id: str, agent_session_id: str | None = None) -> str:
         return (await self.git_diff_result(project_id, agent_session_id=agent_session_id)).output
 
