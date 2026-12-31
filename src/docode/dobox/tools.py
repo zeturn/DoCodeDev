@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import posixpath
+import shlex
 import difflib
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -29,6 +30,13 @@ GIT_STATUS_FALLBACK_COMMAND = (
     "':(exclude)*.pyo'"
 )
 ToolCallable = Callable[..., Awaitable[ToolResult]]
+
+
+PATCH_FORMAT_HELP = (
+    "The patch was not applied. Send a unified diff: '--- a/path', '+++ b/path', '@@ -1,3 +1,4 @@', then lines that start "
+    "with a space, '-' or '+'. The '*** Begin Patch' format is not supported. For a small change use replace_in_file or "
+    "edit_file; for a new or short file use write_file."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +98,9 @@ class DoBoxTools:
         command_timeout_seconds: int = 120,
         output_limit_bytes: int = 1_000_000,
         command_overrides: dict[str, str] | None = None,
+        attached: bool = False,
     ) -> None:
+        self.attached = attached
         self.client = client
         self.project_id = project_id
         self.agent_session_id = agent_session_id
@@ -103,7 +113,7 @@ class DoBoxTools:
             self.command_overrides[name] = command
 
     def definitions(self) -> list[ToolDefinition]:
-        return [
+        definitions = [
             ToolDefinition("run_command", "Run a shell command inside the project sandbox.", {"command": "string", "cwd": "string"}, self.run_command),
             ToolDefinition("read_file", "Read a file under /workspace.", {"path": "string"}, self.read_file),
             ToolDefinition(
@@ -143,6 +153,14 @@ class DoBoxTools:
             ToolDefinition("preview", "Create or fetch a preview URL for a sandbox service port.", {"port": "integer"}, self.preview),
             ToolDefinition("logs", "Read recent sandbox logs for debugging.", {"tail": "integer"}, self.logs),
         ]
+
+        if self.attached:
+            definitions = [item for item in definitions if item.name not in {"git_commit", "preview", "logs"}]
+            definitions.append(ToolDefinition(
+                "run_check", "Run an existing test, build, lint or smoke check and record the outcome.",
+                {"command": "string", "cwd": "string"}, self.run_command,
+            ))
+        return definitions
 
     async def call(self, tool_name: str, args: dict[str, Any]) -> ToolResult:
         for definition in self.definitions():
@@ -231,6 +249,8 @@ class DoBoxTools:
             return ToolResult(tool="edit_file", output="expected_occurrences must be at least 1", exit_code=2, metadata={"path": path})
 
         file_result = await self.client.read_file(self.project_id, path, agent_session_id=self.agent_session_id)
+        if self.attached and getattr(file_result, "truncated", False):
+            return ToolResult(tool="edit_file", output="Use a patch to edit this file because the read was truncated.", exit_code=2)
         original = file_result.content if isinstance(file_result, FileResult) else str(file_result)
         occurrences = original.count(old_text)
         metadata = {"path": path, "expected_occurrences": expected, "occurrences": occurrences}
@@ -267,6 +287,17 @@ class DoBoxTools:
     async def apply_patch(self, patch: str) -> ToolResult:
         if not isinstance(patch, str) or not patch.strip():
             return ToolResult(tool="apply_patch", output="patch must be a non-empty unified diff string", exit_code=2)
+        if self.attached:
+            if "*** Begin Patch" in patch:
+                return ToolResult(tool="apply_patch", output=PATCH_FORMAT_HELP, exit_code=2)
+            # Models often miscount hunk lines and drop the last newline.
+            if not patch.endswith("\n"):
+                patch += "\n"
+            result = await self.run_command(f"printf '%s' {shlex.quote(patch)} | git apply --recount -")
+            if result.exit_code != 0:
+                return ToolResult(tool="apply_patch", output=f"{result.output.rstrip()}\n{PATCH_FORMAT_HELP}", exit_code=result.exit_code)
+            diff = await self.client.git_diff(self.project_id, agent_session_id=self.agent_session_id)
+            return self._compress("apply_patch", diff, 0, {"patch_bytes": len(patch.encode("utf-8"))})
         patch_path = ".docode_apply_patch.diff"
         await self.client.write_file(self.project_id, patch_path, patch, agent_session_id=self.agent_session_id)
         command = (
@@ -304,6 +335,8 @@ class DoBoxTools:
         try:
             result = await self.client.git_status(self.project_id, agent_session_id=self.agent_session_id)
         except Exception as exc:
+            if self.attached:
+                raise
             return await self.git_status_command_fallback(exc)
         return self._compress("git_status", filter_status_output(result.output), result.exit_code, truncated=result.truncated)
 
@@ -314,6 +347,8 @@ class DoBoxTools:
                 return self._compress("git_diff", filter_diff_output(result.output), result.exit_code, truncated=result.truncated)
             diff = await self.client.git_diff(self.project_id, agent_session_id=self.agent_session_id)
         except Exception as exc:
+            if self.attached:
+                raise
             return await self.git_diff_command_fallback(exc)
         return self._compress("git_diff", filter_diff_output(diff), 0)
 
@@ -538,8 +573,8 @@ def unified_diff_preview(path: str, before: str, after: str, *, max_bytes: int =
         difflib.unified_diff(
             before.splitlines(keepends=True),
             after.splitlines(keepends=True),
-            fromfile=f"a/{path}",
-            tofile=f"b/{path}",
+            fromfile=f"a/{path.lstrip('/')}",
+            tofile=f"b/{path.lstrip('/')}",
         )
     )
     encoded = diff.encode("utf-8")

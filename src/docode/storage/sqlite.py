@@ -139,6 +139,30 @@ class SQLiteJobRepository(JobRepository):
                 rows = self._conn.execute("SELECT * FROM docode_jobs ORDER BY created_at ASC").fetchall()
             return [job_from_row(row) for row in rows]
 
+    async def list_workspace_jobs(self, owner: str, workspace_id: str, mode: str) -> list[CodingJob]:
+        async with self._lock:
+            rows = self._conn.execute(
+                """SELECT * FROM docode_jobs WHERE user_id = ? AND dobox_project_id = ? AND artifact_mode = ?
+                   ORDER BY created_at DESC LIMIT 20""",
+                (owner, workspace_id, mode),
+            ).fetchall()
+            return [job_from_row(row) for row in rows]
+
+    async def latest_step_content(self, job_id: str, kind: str) -> dict[str, Any]:
+        async with self._lock:
+            row = self._conn.execute(
+                "SELECT content FROM docode_steps WHERE job_id = ? AND kind = ? ORDER BY step_index DESC LIMIT 1",
+                (job_id, kind),
+            ).fetchone()
+            return json.loads(row["content"]) if row else {}
+
+    async def workspace_error_index(self, job_id: str) -> int:
+        async with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(step_index), -1) + 1 FROM docode_steps WHERE job_id = ?", (job_id,),
+            ).fetchone()
+            return int(row[0])
+
     async def claim_job(self, job_id: str) -> CodingJob | None:
         async with self._lock:
             now = iso(utcnow())
