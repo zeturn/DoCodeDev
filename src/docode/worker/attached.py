@@ -29,8 +29,14 @@ Write the final summary in the language of the user request."""
 NOTE_HINT = """The user watches your progress. If you call a tool now, add a note to the JSON:
 {"type":"tool_call","note":"...","tool_name":"...","args":{...}}
 The note is one short, plain sentence in the language of the user request. It says what you found
-or what you do next, and it does not repeat an earlier note."""
+or what you do next, and it does not repeat an earlier note.
+A final_candidate ends the task at once. Never use it to announce work that you have not done."""
+NOTHING_DONE = """You ended the task without using a tool, so nothing has been done. If the request needs work in the
+workspace, start it now with a tool_call. If you can answer without looking at the workspace, send the
+complete answer as final_candidate again."""
 STEPS_BETWEEN_NOTES = 2
+CHAT_TURNS = 12
+CHAT_CHARACTERS = 24000
 READ_TOOLS = {"read_file", "read_file_range", "read_symbol", "list_files", "search", "git_status", "git_diff"}
 EDIT_TOOLS = {"write_file", "replace_in_file", "edit_file", "apply_patch"}
 CHECK_TOOLS = {"run_check", "run_tests", "run_build", "run_lint"}
@@ -84,6 +90,28 @@ def tail(value: str, limit: int = 8192) -> str:
     return value.encode("utf-8")[-limit:].decode("utf-8", errors="ignore")
 
 
+async def conversation(repository, job) -> str:
+    """What the user and DoCode said before in this chat. The newest turns are kept when it gets long."""
+    turns: list[str] = []
+    room = CHAT_CHARACTERS
+    for earlier in reversed(await repository.earlier_chat_jobs(job, CHAT_TURNS)):
+        steps = await repository.list_steps(earlier.id)
+        result = next((step.content for step in reversed(steps) if step.kind == "workspace_result"), {})
+        files = ", ".join(item["path"] for item in result.get("changed_files", [])[:30])
+        answer = earlier.result_summary or f"(No answer. {ERRORS.get(earlier.failure_reason or '', ERRORS['failed'])})"
+        turn = f"User: {earlier.instruction[:3000]}\nYou: {answer[:4000]}" + (f"\nFiles you changed: {files[:1500]}" if files else "")
+        if len(turn) > room:
+            break
+        room -= len(turn)
+        turns.append(turn)
+    if not turns:
+        return ""
+    return (
+        "Earlier in this conversation (files may have changed since, so read them again before you edit):\n"
+        + "\n\n".join(reversed(turns)) + "\n\n"
+    )
+
+
 async def run_attached(config, repository, job_id, sandbox: AttachedSandbox, llm_factory=None) -> None:
     job = await repository.claim_job(job_id)
     if job is None:
@@ -113,14 +141,19 @@ async def run_attached(config, repository, job_id, sandbox: AttachedSandbox, llm
             definitions = tools.definitions()
             allowed = {definition.name for definition in definitions}
             observations: list[str] = []
-            unchecked = reminded = False
+            earlier = await conversation(repository, job)
+            unchecked = reminded = acted = nudged = False
             silent_steps = STEPS_BETWEEN_NOTES
             for _ in range(min(job.max_iterations, job.max_tool_calls)):
-                context = f"User request:\n{job.instruction}\n\nRecent tool results:\n" + "\n\n".join(observations[-14:])
+                context = f"{earlier}User request:\n{job.instruction}\n\nRecent tool results:\n" + "\n\n".join(observations[-14:])
                 if silent_steps >= STEPS_BETWEEN_NOTES:
                     context += f"\n\n{NOTE_HINT}"
                 decision = await llm.decide(system=SYSTEM, messages=[], tools=definitions, context=context)
                 if decision.type == "final_candidate" and decision.summary and decision.summary.strip():
+                    if not acted and not nudged:
+                        nudged = True
+                        observations.append(NOTHING_DONE)
+                        continue
                     if unchecked and not reminded:
                         reminded = True
                         observations.append(
@@ -139,6 +172,7 @@ async def run_attached(config, repository, job_id, sandbox: AttachedSandbox, llm
                 kind = "read" if name in READ_TOOLS else "edit" if name in EDIT_TOOLS else "check" if name in CHECK_TOOLS else "command"
                 if kind == "command" and looks_like_check(str(args.get("command", ""))):
                     kind = "check"
+                acted = True
                 told = ""
                 silent_steps += 1
                 if decision.note:

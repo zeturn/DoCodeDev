@@ -16,6 +16,16 @@ class JobRepository:
     async def list_jobs(self, statuses: set[JobStatus] | None = None) -> list[CodingJob]:
         raise NotImplementedError
 
+    async def earlier_chat_jobs(self, job: CodingJob, limit: int) -> list[CodingJob]:
+        """The finished jobs of the same chat, oldest first."""
+        if not job.chat_id or job.chat_id == job.id:
+            return []
+        return [
+            item for item in await self.list_jobs({JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.STOPPED})
+            if (item.chat_id or item.id) == job.chat_id and item.id != job.id
+            and item.user_id == job.user_id and item.dobox_project_id == job.dobox_project_id
+        ][-limit:]
+
     async def claim_job(self, job_id: str) -> CodingJob | None:
         raise NotImplementedError
 

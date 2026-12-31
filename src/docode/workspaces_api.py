@@ -27,6 +27,7 @@ ATTACHED = "workspaces"
 
 class TaskRequest(BaseModel):
     id: str = Field(pattern=TASK_ID)
+    chat_id: str | None = Field(default=None, pattern=TASK_ID)
     owner: str = Field(min_length=1, max_length=128)
     workspace_id: str = Field(pattern=TASK_ID)
     instruction: str = Field(min_length=1, max_length=8000)
@@ -130,6 +131,10 @@ def create_app(*, runner_type=JobRunnerService) -> FastAPI:
                 if not matches(existing, body.owner, body.workspace_id):
                     raise HTTPException(404, "Task not found.")
                 return await view(repo, existing, include_detail=True)
+            if body.chat_id not in {None, body.id}:
+                first = await repo.get_job(body.chat_id)
+                if first is None or not matches(first, body.owner, body.workspace_id) or first.chat_id not in {None, first.id}:
+                    raise HTTPException(404, "Chat not found.")
             for task_id in tuple(app.state.tasks):
                 active = await repo.get_job(task_id)
                 if active is None or terminal_status(active.status):
@@ -141,7 +146,7 @@ def create_app(*, runner_type=JobRunnerService) -> FastAPI:
             if len(app.state.tasks) >= app.state.limit:
                 raise HTTPException(429, "The AI task limit has been reached.")
             job = CodingJob(
-                id=body.id, user_id=body.owner, dobox_project_id=body.workspace_id,
+                id=body.id, chat_id=body.chat_id or body.id, user_id=body.owner, dobox_project_id=body.workspace_id,
                 instruction=body.instruction.replace(grant, "[redacted]"), provider="openai",
                 model=body.model.replace(grant, "[redacted]"),
                 max_runtime_seconds=body.max_runtime_seconds, artifact_mode=ATTACHED, sandbox_network_mode="offline",
@@ -153,10 +158,15 @@ def create_app(*, runner_type=JobRunnerService) -> FastAPI:
             return await view(repo, job, include_detail=True)
 
     @app.get("/tasks")
-    async def list_tasks(owner: str, workspace_id: str):
+    async def list_tasks(owner: str, workspace_id: str, chat_id: str | None = None):
         repo = app.state.repo
-        jobs = await repo.list_workspace_jobs(owner, workspace_id, ATTACHED)
+        jobs = await repo.list_workspace_jobs(owner, workspace_id, ATTACHED, chat_id)
         return [await view(repo, job, include_detail=False) for job in jobs]
+
+    @app.get("/chats")
+    async def list_chats(owner: str, workspace_id: str):
+        chats = await app.state.repo.list_workspace_chats(owner, workspace_id, ATTACHED)
+        return [{**chat, "title": " ".join(chat["title"].split())[:200], "status": public_status(JobStatus(chat["status"]))} for chat in chats]
 
     @app.get("/tasks/{job_id}")
     async def get_task(job_id: str, owner: str, workspace_id: str, after: int = -1):
@@ -188,14 +198,15 @@ def matches(job: CodingJob, owner: str, workspace_id: str) -> bool:
     return job.artifact_mode == ATTACHED and job.user_id == owner and job.dobox_project_id == workspace_id
 
 
+def public_status(status: JobStatus) -> str:
+    return status.value if status == JobStatus.QUEUED or terminal_status(status) else "running"
+
+
 async def view(repo, job: CodingJob, *, include_detail: bool) -> dict:
     result = await repo.latest_step_content(job.id, "workspace_result") if terminal_status(job.status) else {}
-    if job.status == JobStatus.QUEUED or terminal_status(job.status):
-        status = job.status.value
-    else:
-        status = "running"
     payload = {
-        "id": job.id, "instruction": job.instruction, "model": job.model, "status": status,
+        "id": job.id, "chat_id": job.chat_id or job.id, "instruction": job.instruction, "model": job.model,
+        "status": public_status(job.status),
         "summary": job.result_summary, "error": ERRORS.get(job.failure_reason, ERRORS["failed"]) if job.failure_reason else None,
         "created_at": job.created_at, "completed_at": job.completed_at,
         "changed_files": result.get("changed_files", []), "diff_truncated": result.get("diff_truncated", False),
