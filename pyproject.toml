@@ -35,5 +35,7 @@ packages = ["src/docode"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# The fixtures are practice projects with their own, partly failing, tests.
+norecursedirs = ["fixtures", ".*", "build", "dist", "node_modules", "venv"]
 pythonpath = ["src"]
 asyncio_mode = "auto"

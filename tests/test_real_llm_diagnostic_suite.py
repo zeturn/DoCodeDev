@@ -142,7 +142,7 @@ class DiagnosticLocalTools:
         if base.is_file():
             paths = [base.relative_to(self.workspace).as_posix()]
         else:
-            paths = sorted(file.relative_to(self.workspace).as_posix() for file in base.rglob("*") if file.is_file() and "__pycache__" not in file.parts)
+            paths = sorted(file.relative_to(self.workspace).as_posix() for file in base.rglob("*") if file.is_file() and not {"__pycache__", ".git"} & set(file.parts))
         return ToolResult(tool="list_files", output="\n".join(paths) + ("\n" if paths else ""))
 
     async def read_file(self, path: str) -> ToolResult:
@@ -204,7 +204,7 @@ class DiagnosticLocalTools:
         matches: list[str] = []
         files = [root] if root.is_file() else [file for file in root.rglob("*") if file.is_file()]
         for file in files:
-            if "__pycache__" in file.parts or file.suffix == ".pyc":
+            if {"__pycache__", ".git"} & set(file.parts) or file.suffix == ".pyc":
                 continue
             try:
                 lines = file.read_text(encoding="utf-8").splitlines()
@@ -279,7 +279,7 @@ class DiagnosticLocalTools:
         return {
             file.relative_to(self.workspace).as_posix(): file.read_text(encoding="utf-8")
             for file in self.workspace.rglob("*")
-            if file.is_file() and "__pycache__" not in file.parts and not file.name.endswith(".pyc")
+            if file.is_file() and not {"__pycache__", ".git"} & set(file.parts) and not file.name.endswith(".pyc")
         }
 
 
