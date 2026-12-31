@@ -67,6 +67,8 @@ class CodingJob:
     created_at: datetime = field(default_factory=utcnow)
     updated_at: datetime = field(default_factory=utcnow)
     completed_at: datetime | None = None
+    # The first job of a chat gives the chat its ID. Later jobs carry it.
+    chat_id: str | None = None
 
 
 SENSITIVE_JOB_FIELDS = frozenset({"apicred_access_token"})

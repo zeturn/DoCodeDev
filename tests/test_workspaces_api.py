@@ -1,6 +1,7 @@
 import asyncio
 import itertools
 import sqlite3
+import time
 
 import httpx
 import pytest
@@ -11,7 +12,7 @@ from docode.dobox.types import CommandResult, FileResult
 from docode.llm.decision import AgentDecision, parse_decision
 from docode.storage.models import CodingJob, JobStatus
 from docode.storage.repository import InMemoryJobRepository
-from docode.worker.attached import AttachedSandbox, failure_code
+from docode.worker.attached import CHAT_CHARACTERS, AttachedSandbox, conversation, failure_code
 from docode.worker.runner import JobRunnerService
 from docode.workspaces_api import create_app
 
@@ -254,6 +255,116 @@ def test_task_service_cancel_restart_and_secrets(monkeypatch, tmp_path):
     with sqlite3.connect(db) as connection:
         dump = "\n".join(connection.iterdump())
         assert GRANT not in dump
+
+
+def test_chats_keep_their_turns_together(monkeypatch, tmp_path):
+    db = configure(monkeypatch, tmp_path)
+    async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda request: httpx.Response(204))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: async_client(transport=transport, **kwargs))
+    contexts = []
+
+    class Runner(JobRunnerService):
+        def __init__(self, *, config, repository, attached):
+            async def model(job):
+                class Model:
+                    async def decide(self, *, context, **kwargs):
+                        if "without using a tool" not in context:
+                            contexts.append(context)
+                        return AgentDecision(type="final_candidate", summary=f"Answer to {job.instruction}")
+                return Model()
+
+            attached = AttachedSandbox(FakeWorkspace(), "http://controller.test", GRANT)
+            super().__init__(config=config, repository=repository, attached=attached, llm_factory=model)
+
+    def ask(client, id, text, chat=None, scope=SCOPE):
+        result = client.post("/tasks", headers=HEADERS, json={
+            "id": id, **scope, "instruction": text, "model": "selected", "grant": GRANT,
+            "max_runtime_seconds": 1200, **({"chat_id": chat} if chat else {}),
+        })
+        for _ in range(200):
+            if result.status_code != 202:
+                break
+            row = client.get(f"/tasks/{id}", headers=HEADERS, params=scope).json()["task"]
+            if row["status"] == "succeeded" and id not in client.app.state.tasks:
+                break
+            time.sleep(0.01)
+        return result.status_code
+
+    first, second, other, late = "1" * 32, "2" * 32, "3" * 32, "4" * 32
+    with TestClient(create_app(runner_type=Runner)) as client:
+        assert ask(client, first, "First\n question") == 202
+        assert ask(client, other, "Another topic") == 202
+        assert ask(client, second, "Second question", first) == 202
+        assert ask(client, late, "Nothing", second) == 404
+        assert ask(client, late, "Nothing", first, {**SCOPE, "owner": "stranger"}) == 404
+        assert ask(client, late, "Nothing", first, {**SCOPE, "workspace_id": "d" * 32}) == 404
+        chats = client.get("/chats", headers=HEADERS, params=SCOPE).json()
+        assert [(chat["id"], chat["title"], chat["turns"], chat["status"]) for chat in chats] == [
+            (first, "First question", 2, "succeeded"), (other, "Another topic", 1, "succeeded"),
+        ]
+        assert client.get("/chats", headers=HEADERS, params={**SCOPE, "owner": "stranger"}).json() == []
+        rows = client.get("/tasks", headers=HEADERS, params={**SCOPE, "chat_id": first}).json()
+        assert [(row["id"], row["chat_id"]) for row in rows] == [(second, first), (first, first)]
+        assert "Earlier in this conversation" not in contexts[0] + contexts[1]
+        assert "User: First\n question\nYou: Answer to First" in contexts[2]
+        assert "Another topic" not in contexts[2]
+        assert contexts[2].index("You: Answer") < contexts[2].index("User request:\nSecond question")
+    # A task from before chats existed is a chat of its own that can be continued.
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE docode_jobs SET chat_id = NULL WHERE id = ?", (other,))
+    connection.close()
+    with TestClient(create_app(runner_type=Runner)) as client:
+        assert ask(client, late, "Go on", other) == 202
+        assert "User: Another topic" in contexts[3]
+        assert client.get("/chats", headers=HEADERS, params=SCOPE).json()[0]["turns"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_plan_is_not_accepted_as_the_result():
+    workspace = FakeWorkspace()
+    repo = InMemoryJobRepository()
+    await repo.create_job(CodingJob(
+        id=JOB, user_id="owner", instruction="Edit it", dobox_project_id=WORKSPACE,
+        sandbox_network_mode="offline", model="selected",
+    ))
+    decisions = iter([
+        AgentDecision(type="final_candidate", summary="I will edit it first."),
+        tool("write_file", path="reader.py", content="new"), tool("run_check", command="pytest"),
+        AgentDecision(type="final_candidate", summary="Edited."),
+    ])
+    contexts = []
+
+    class Model:
+        async def decide(self, *, context, **kwargs):
+            contexts.append(context)
+            return next(decisions)
+
+    async def model(_):
+        return Model()
+
+    runner = JobRunnerService(
+        config=DocodeConfig(sandbox_retention="delete_always"), repository=repo,
+        attached=AttachedSandbox(workspace, "http://controller.test", GRANT), llm_factory=model,
+    )
+    await runner.run_job(JOB)
+    assert (await repo.get_job(JOB)).result_summary == "Edited."
+    assert workspace.files["reader.py"] == "new"
+    assert "without using a tool" in contexts[1]
+
+
+@pytest.mark.asyncio
+async def test_long_chats_keep_the_newest_turns():
+    repo = InMemoryJobRepository()
+    for number in range(20):
+        await repo.create_job(CodingJob(
+            id=f"job-{number}", chat_id="job-0", user_id="owner", instruction=f"Question {number}. " + "x" * 2500,
+            dobox_project_id=WORKSPACE, status=JobStatus.QUEUED if number == 19 else JobStatus.STOPPED, failure_reason="cancelled",
+        ))
+    text = await conversation(repo, await repo.get_job("job-19"))
+    assert "Question 18." in text and "Question 5." not in text
+    assert "The task was cancelled." in text
+    assert len(text) < CHAT_CHARACTERS + 500
 
 
 @pytest.mark.asyncio

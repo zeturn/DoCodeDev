@@ -55,7 +55,8 @@ class SQLiteJobRepository(JobRepository):
                 artifact_id TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                completed_at TEXT
+                completed_at TEXT,
+                chat_id TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_docode_jobs_status ON docode_jobs(status);
             CREATE INDEX IF NOT EXISTS idx_docode_jobs_user_id ON docode_jobs(user_id);
@@ -92,6 +93,7 @@ class SQLiteJobRepository(JobRepository):
         self._ensure_column("docode_jobs", "base_branch", "TEXT NOT NULL DEFAULT 'main'")
         self._ensure_column("docode_jobs", "apicred_access_token", "TEXT")
         self._ensure_column("docode_jobs", "quality", "TEXT NOT NULL DEFAULT 'balanced'")
+        self._ensure_column("docode_jobs", "chat_id", "TEXT")
         self._conn.commit()
 
     def _ensure_column(self, table: str, column: str, definition: str) -> None:
@@ -112,9 +114,9 @@ class SQLiteJobRepository(JobRepository):
                     dobox_project_id, dobox_sandbox_id, dobox_agent_session_id, provider, model, quality, apicred_access_token, status, max_iterations,
                     max_runtime_seconds, max_consecutive_failures, max_tool_calls, max_llm_tokens, max_llm_cost, artifact_mode, sandbox_network_mode, result_summary, failure_reason,
                     artifact_id, created_at,
-                    updated_at, completed_at
+                    updated_at, completed_at, chat_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 job_to_row(job),
             )
@@ -139,14 +141,41 @@ class SQLiteJobRepository(JobRepository):
                 rows = self._conn.execute("SELECT * FROM docode_jobs ORDER BY created_at ASC").fetchall()
             return [job_from_row(row) for row in rows]
 
-    async def list_workspace_jobs(self, owner: str, workspace_id: str, mode: str) -> list[CodingJob]:
+    async def list_workspace_jobs(
+        self, owner: str, workspace_id: str, mode: str, chat_id: str | None = None,
+    ) -> list[CodingJob]:
         async with self._lock:
             rows = self._conn.execute(
                 """SELECT * FROM docode_jobs WHERE user_id = ? AND dobox_project_id = ? AND artifact_mode = ?
-                   ORDER BY created_at DESC LIMIT 20""",
-                (owner, workspace_id, mode),
+                   AND (? IS NULL OR COALESCE(chat_id, id) = ?) ORDER BY created_at DESC LIMIT ?""",
+                (owner, workspace_id, mode, chat_id, chat_id, 20 if chat_id is None else 50),
             ).fetchall()
             return [job_from_row(row) for row in rows]
+
+    async def list_workspace_chats(self, owner: str, workspace_id: str, mode: str) -> list[dict[str, Any]]:
+        async with self._lock:
+            rows = self._conn.execute(
+                """SELECT chat.id, first.instruction AS title, chat.turns, last.status, last.created_at AS updated_at
+                   FROM (SELECT COALESCE(chat_id, id) AS id, COUNT(*) AS turns, MAX(created_at) AS latest FROM docode_jobs
+                         WHERE user_id = ? AND dobox_project_id = ? AND artifact_mode = ? GROUP BY COALESCE(chat_id, id)) AS chat
+                   JOIN docode_jobs AS first ON first.id = chat.id
+                   JOIN docode_jobs AS last ON COALESCE(last.chat_id, last.id) = chat.id AND last.created_at = chat.latest
+                   GROUP BY chat.id ORDER BY chat.latest DESC LIMIT 100""",
+                (owner, workspace_id, mode),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    async def earlier_chat_jobs(self, job: CodingJob, limit: int) -> list[CodingJob]:
+        if not job.chat_id or job.chat_id == job.id:
+            return []
+        async with self._lock:
+            rows = self._conn.execute(
+                """SELECT * FROM docode_jobs WHERE COALESCE(chat_id, id) = ? AND id != ? AND user_id = ?
+                   AND dobox_project_id = ? AND status IN ('succeeded', 'failed', 'stopped')
+                   ORDER BY created_at DESC LIMIT ?""",
+                (job.chat_id, job.id, job.user_id, job.dobox_project_id, limit),
+            ).fetchall()
+            return [job_from_row(row) for row in reversed(rows)]
 
     async def latest_step_content(self, job_id: str, kind: str) -> dict[str, Any]:
         async with self._lock:
@@ -196,7 +225,7 @@ class SQLiteJobRepository(JobRepository):
                     base_branch = ?, dobox_project_id = ?, dobox_sandbox_id = ?, dobox_agent_session_id = ?, provider = ?, model = ?,
                     quality = ?, apicred_access_token = ?, status = ?, max_iterations = ?, max_runtime_seconds = ?, max_consecutive_failures = ?, max_tool_calls = ?,
                     max_llm_tokens = ?, max_llm_cost = ?, artifact_mode = ?, sandbox_network_mode = ?, result_summary = ?,
-                    failure_reason = ?, artifact_id = ?, created_at = ?, updated_at = ?, completed_at = ?
+                    failure_reason = ?, artifact_id = ?, created_at = ?, updated_at = ?, completed_at = ?, chat_id = ?
                 WHERE id = ?
                 """,
                 job_update_row(updated),
@@ -307,6 +336,7 @@ def job_to_row(job: CodingJob) -> tuple[object, ...]:
         iso(job.created_at),
         iso(job.updated_at),
         iso(job.completed_at),
+        job.chat_id,
     )
 
 
@@ -345,6 +375,7 @@ def job_from_row(row: sqlite3.Row) -> CodingJob:
         created_at=parse_datetime(row["created_at"]) or utcnow(),
         updated_at=parse_datetime(row["updated_at"]) or utcnow(),
         completed_at=parse_datetime(row["completed_at"]),
+        chat_id=row["chat_id"],
     )
 
 
