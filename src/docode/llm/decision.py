@@ -44,6 +44,7 @@ class AgentDecision:
     remaining_risks: list[str] | None = None
     reasoning: str | None = None
     reasoning_records: list[dict[str, object]] | None = None
+    note: str | None = None
 
 
 class DecisionLLM(Protocol):
@@ -93,6 +94,12 @@ WeavDecisionLLM = DoCodeDecisionAdapter
 
 def parse_decision(raw: str) -> AgentDecision:
     data = parse_json_object(raw)
+    note = data.pop("note", None)
+    decision = _parse_decision(data)
+    return replace(decision, note=note.strip()) if isinstance(note, str) and note.strip() else decision
+
+
+def _parse_decision(data: dict[str, Any]) -> AgentDecision:
     decision_type = str(data.get("type") or data.get("action") or "").strip()
     reasoning, reasoning_records = parse_decision_reasoning(data)
     if decision_type == "tool_call":

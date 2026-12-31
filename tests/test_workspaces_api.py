@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from docode.config import DocodeConfig
 from docode.dobox.types import CommandResult, FileResult
-from docode.llm.decision import AgentDecision
+from docode.llm.decision import AgentDecision, parse_decision
 from docode.storage.models import CodingJob, JobStatus
 from docode.storage.repository import InMemoryJobRepository
 from docode.worker.attached import AttachedSandbox, failure_code
@@ -100,6 +100,42 @@ async def test_attached_job(actions, verified):
         assert steps[-1].content["changed_files"] == []
         assert not workspace.commands
     assert GRANT not in str(steps)
+
+
+@pytest.mark.asyncio
+async def test_notes_reach_the_user_and_the_next_decision():
+    repo = InMemoryJobRepository()
+    await repo.create_job(CodingJob(
+        id=JOB, user_id="owner", instruction="Explain", dobox_project_id=WORKSPACE,
+        sandbox_network_mode="offline", model="selected",
+    ))
+    answers = iter([
+        '{"type":"tool_call","tool_name":"read_file","args":{"path":"reader.py"},"note":" I will read\\n%s first. "}' % GRANT,
+        '{"type":"read_file","path":"reader.py","note":""}',
+        '{"type":"final_candidate","summary":"Done.","note":"ignored"}',
+    ])
+    contexts = []
+
+    class LLM:
+        async def decide(self, *, context, **kwargs):
+            contexts.append(context)
+            return parse_decision(next(answers))
+
+    async def factory(job):
+        return LLM()
+
+    runner = JobRunnerService(
+        config=DocodeConfig(sandbox_retention="delete_always"), repository=repo,
+        attached=AttachedSandbox(FakeWorkspace(), "http://controller.test", GRANT), llm_factory=factory,
+    )
+    await runner.run_job(JOB)
+    events = [step.content for step in await repo.list_steps(JOB) if step.kind == "workspace_event"]
+    assert [(event["type"], event["title"]) for event in events] == [
+        ("message", "I will read [redacted] first."), ("read", "reader.py"), ("read", "reader.py"),
+    ]
+    assert "You told the user: I will read [redacted] first.\nread_file reader.py" in contexts[1]
+    assert contexts[2].count("You told the user") == 1
+    assert ["add a note" in context for context in contexts] == [True, False, False]
 
 
 @pytest.mark.asyncio
