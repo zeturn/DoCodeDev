@@ -13,7 +13,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      - run: python -m pip install -e ".[dev]"
+      - run: bash .github/install-public.sh
       - run: python -m pytest
 
   package:
@@ -33,7 +33,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      - run: python -m pip install -e ".[dev]"
+      - run: bash .github/install-public.sh
       - run: docode eval scaffold .docode/eval-suite --force
       - run: >
           docode eval run tests/fixtures/eval-results
