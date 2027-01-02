@@ -354,6 +354,38 @@ async def test_a_plan_is_not_accepted_as_the_result():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("bad", "status"), [(2, "succeeded"), (3, "failed")])
+async def test_an_unreadable_reply_is_asked_for_again(bad, status):
+    workspace = FakeWorkspace()
+    repo = InMemoryJobRepository()
+    await repo.create_job(CodingJob(
+        id=JOB, user_id="owner", instruction="Edit it", dobox_project_id=WORKSPACE,
+        sandbox_network_mode="offline", model="selected",
+    ))
+    replies = iter(["I will edit the file now."] * bad + [
+        '{"type":"tool_call","tool_name":"write_file","args":{"path":"reader.py","content":"new"}}',
+        '{"type":"tool_call","tool_name":"run_check","args":{"command":"true"}}',
+        '{"type":"final_candidate","summary":"Edited."}',
+    ])
+    contexts = []
+
+    async def model(job):
+        class Model:
+            async def decide(self, *, context, **kwargs):
+                contexts.append(context)
+                return parse_decision(next(replies))
+        return Model()
+
+    await JobRunnerService(
+        config=DocodeConfig(sandbox_retention="delete_always"), repository=repo,
+        attached=AttachedSandbox(workspace, "http://controller.test", GRANT), llm_factory=model,
+    ).run_job(JOB)
+    assert "could not be read" in contexts[1]
+    assert (await repo.get_job(JOB)).status.value == status
+    assert workspace.files["reader.py"] == ("new" if status == "succeeded" else "old")
+
+
+@pytest.mark.asyncio
 async def test_long_chats_keep_the_newest_turns():
     repo = InMemoryJobRepository()
     for number in range(20):

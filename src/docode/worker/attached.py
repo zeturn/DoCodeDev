@@ -34,6 +34,9 @@ A final_candidate ends the task at once. Never use it to announce work that you 
 NOTHING_DONE = """You ended the task without using a tool, so nothing has been done. If the request needs work in the
 workspace, start it now with a tool_call. If you can answer without looking at the workspace, send the
 complete answer as final_candidate again."""
+BAD_REPLY = """Your last reply could not be read, and nothing was done. Reply with exactly one JSON object in the
+required format and no other text."""
+BAD_REPLIES = 3
 STEPS_BETWEEN_NOTES = 2
 CHAT_TURNS = 12
 CHAT_CHARACTERS = 24000
@@ -144,11 +147,20 @@ async def run_attached(config, repository, job_id, sandbox: AttachedSandbox, llm
             earlier = await conversation(repository, job)
             unchecked = reminded = acted = nudged = False
             silent_steps = STEPS_BETWEEN_NOTES
+            unreadable = 0
             for _ in range(min(job.max_iterations, job.max_tool_calls)):
                 context = f"{earlier}User request:\n{job.instruction}\n\nRecent tool results:\n" + "\n\n".join(observations[-14:])
                 if silent_steps >= STEPS_BETWEEN_NOTES:
                     context += f"\n\n{NOTE_HINT}"
-                decision = await llm.decide(system=SYSTEM, messages=[], tools=definitions, context=context)
+                try:
+                    decision = await llm.decide(system=SYSTEM, messages=[], tools=definitions, context=context)
+                except (KeyError, TypeError, ValueError):
+                    unreadable += 1
+                    if unreadable == BAD_REPLIES:
+                        raise
+                    observations.append(BAD_REPLY)
+                    continue
+                unreadable = 0
                 if decision.type == "final_candidate" and decision.summary and decision.summary.strip():
                     if not acted and not nudged:
                         nudged = True
